@@ -76,7 +76,7 @@ describe("Scheduler firing", () => {
 
   it("queues as follow-up when the agent is busy", () => {
     const { scheduler, deps, setClock } = harness({ isIdle: vi.fn(() => false) });
-    scheduler.add({ fireAt: 1000, message: "continue", kind: "auto-resume" });
+    scheduler.add({ fireAt: 1000, message: "continue", kind: "manual" });
     setClock(2000);
     scheduler.tick();
     expect(deps.sendUserMessage).toHaveBeenCalledWith("continue", {

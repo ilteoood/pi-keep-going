@@ -7,7 +7,7 @@ import {
   recordCancelled,
   type JobEvent,
 } from "../src/persist";
-import type { Job } from "../src/limits/types";
+import type { Job } from "../src/types";
 
 /** Build a custom session entry carrying a job event. */
 function entry(data: JobEvent | unknown) {
@@ -39,12 +39,12 @@ describe("reduceJobEntries", () => {
     expect(fired).toHaveLength(0);
   });
 
-  it("keeps /kg auto jobs across a rebuild", () => {
+  it("keeps scheduled jobs across a rebuild", () => {
     const jobs = reduceJobEntries([
-      entry({ event: "created", id: "a", fireAt: 1000, message: "keep going", kind: "auto" }),
+      entry({ event: "created", id: "a", fireAt: 1000, message: "keep going", kind: "manual" }),
     ]);
     expect(jobs).toEqual([
-      { id: "a", fireAt: 1000, message: "keep going", kind: "auto", state: "created" },
+      { id: "a", fireAt: 1000, message: "keep going", kind: "manual", state: "created" },
     ]);
   });
 
@@ -85,7 +85,7 @@ describe("record helpers", () => {
       id: "j1",
       fireAt: 1234,
       message: "continue",
-      kind: "auto-resume",
+      kind: "manual",
       state: "created",
     };
     recordCreated({ appendEntry }, job);
@@ -94,7 +94,7 @@ describe("record helpers", () => {
       id: "j1",
       fireAt: 1234,
       message: "continue",
-      kind: "auto-resume",
+      kind: "manual",
     });
   });
 

@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { Job, JobKind } from "./limits/types";
+import type { Job, JobKind } from "./types";
 
 /**
  * Job persistence as an append-only event log of custom session entries.
@@ -57,7 +57,7 @@ function isJobEvent(data: unknown): data is JobEvent {
       typeof e.id === "string" &&
       typeof e.fireAt === "number" &&
       typeof e.message === "string" &&
-      (e.kind === "manual" || e.kind === "auto" || e.kind === "auto-resume")
+      e.kind === "manual"
     );
   }
   if (e.event === "cancelled" || e.event === "fired") {

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Job, JobKind } from "./limits/types";
+import type { Job, JobKind } from "./types";
 
 /**
  * One-shot job scheduler.

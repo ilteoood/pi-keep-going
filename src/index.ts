@@ -1,7 +1,8 @@
 import type {
   ExtensionAPI,
   ExtensionContext,
-  SessionEntry,
+  SessionStartEvent,
+  SessionTreeEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Scheduler } from "./scheduler";
 import {
@@ -15,24 +16,6 @@ import { pickCompanion, type CompanionStyle } from "./anim";
 import { detectColorMode, type ColorMode } from "./sprite";
 import { humanizeDuration } from "./duration";
 import { parseKgCommand } from "./command";
-import { detectUsageLimit, providerFamily, type Cached429, type ProviderFamily } from "./limits/detect";
-import {
-  checkAutoResumeGates,
-  decideAutoResume,
-  type AutoResumeDecision,
-  type AutoResumeState,
-} from "./guards";
-import {
-  fallbackStreak,
-  isErrorHandled,
-  recordResumeDecision,
-  type ResetSource,
-  type ResumeDecisionEntry,
-} from "./resume-log";
-import { errText, type UsageResult } from "./limits/client";
-import { fetchCodexReset } from "./limits/codex";
-import { fetchAnthropicReset } from "./limits/anthropic";
-import { fetchGeminiReset } from "./limits/gemini";
 import {
   loadSettings,
   defaultSettingsIO,
@@ -41,26 +24,21 @@ import {
   DEFAULT_SETTINGS,
   type KeepGoingSettings,
 } from "./settings";
-import { getAgentDir, readStoredCredential } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { defaultLeaseIO, leasePath, refreshLease, type LeaseRole } from "./lease";
 
 /**
- * pi-keep-going — thin adapter wiring the pure scheduler/detect/guards/settings
- * modules to a live Pi session. The `/kg` command schedules one-shot follow-ups;
- * on a settled usage-limit error the extension auto-resumes at the reset time.
+ * pi-keep-going — thin adapter wiring the pure scheduler/settings modules to a
+ * live Pi session. The `/kg` command schedules one-shot follow-up messages,
+ * either after a duration (`/kg 40m`) or at a time of day (`/kg 19:30`).
  */
 
 const WIDGET_ID = "keep-going";
 
-const RETIRED_NOTICE =
-  "pi-keep-going is retired; pi-seat now resumes after usage limits. " +
-  "To move: pi install npm:pi-seat, then pi remove npm:pi-keep-going";
-
 /**
  * Companion frame interval. Deliberately slower than a spinner: the animation is
  * blinks and ear twitches, which read fine this slow, and the widget can be on
- * screen for hours during a usage-limit wait, where every frame is a wakeup on
- * an otherwise idle process.
+ * screen for hours, where every frame is a wakeup on an otherwise idle process.
  */
 const ANIMATION_INTERVAL_MS = 900;
 
@@ -68,13 +46,6 @@ export default function (pi: ExtensionAPI): void {
   let ctx: ExtensionContext | null = null;
   let scheduler: Scheduler | null = null;
   let settings: KeepGoingSettings = DEFAULT_SETTINGS;
-  let cached429: Cached429 | null = null;
-  let autoResume: AutoResumeState = { count: 0, lastResumeAt: null };
-  // Generation guard: a per-session id + AbortController so a late usage-API
-  // fetch cannot write into a session that was replaced (/new, /resume, fork)
-  // or torn down while it was in flight.
-  let generation = 0;
-  let sessionAbort: AbortController | null = null;
   // Advisory single-firer lease: a second pi process on the same session becomes
   // a read-only reader and never fires, so scheduled jobs are sent exactly once.
   const leaseIO = defaultLeaseIO();
@@ -118,12 +89,6 @@ export default function (pi: ExtensionAPI): void {
       self: { pid: process.pid, sessionId },
       now: Date.now(),
     });
-  }
-
-  const AUTO_FETCH_TIMEOUT_MS = 10_000;
-  function autoSignal(): AbortSignal {
-    const timeout = AbortSignal.timeout(AUTO_FETCH_TIMEOUT_MS);
-    return sessionAbort ? AbortSignal.any([sessionAbort.signal, timeout]) : timeout;
   }
 
   const remaining = (fireAt: number): string =>
@@ -194,21 +159,13 @@ export default function (pi: ExtensionAPI): void {
     stopAnimation();
     companionStyle = null;
     companionTick = 0;
-    cached429 = null;
-    autoResume = { count: 0, lastResumeAt: null };
-    generation += 1;
-    sessionAbort?.abort();
     scheduler?.stop();
     scheduler = null;
     sessionLeasePath = null;
     // A session without a UI (print/json mode, subagent children) runs one prompt
     // and exits, so a scheduled job could never fire there; stay fully inert
-    // instead of querying usage APIs, writing leases, or replaying due jobs.
-    if (!sessionCtx.hasUI) {
-      sessionAbort = null;
-      return;
-    }
-    sessionAbort = new AbortController();
+    // instead of writing leases or replaying due jobs.
+    if (!sessionCtx.hasUI) return;
     sessionId = sessionCtx.sessionManager.getSessionId();
     sessionLeasePath = leasePath(getAgentDir(), sessionId);
     refreshLeaseRole();
@@ -218,139 +175,31 @@ export default function (pi: ExtensionAPI): void {
     refreshWidget();
   }
 
-  pi.on("session_start", (event, sessionCtx) => {
+  pi.on("session_start", (_event: SessionStartEvent, sessionCtx: ExtensionContext) => {
     setup(sessionCtx);
-    if (event.reason === "startup" && sessionCtx.hasUI) sessionCtx.ui.notify(RETIRED_NOTICE, "warning");
   });
-  pi.on("session_tree", (_event, sessionCtx) => setup(sessionCtx));
+  pi.on("session_tree", (_event: SessionTreeEvent, sessionCtx: ExtensionContext) =>
+    setup(sessionCtx),
+  );
   pi.on("session_shutdown", () => {
     scheduler?.stop();
     scheduler = null;
     stopAnimation();
     companionStyle = null;
     ctx = null;
-    cached429 = null;
-    generation += 1;
-    sessionAbort?.abort();
-    sessionAbort = null;
-  });
-
-  // Cache the most recent 429 (for reset-time headers); clear it on any success.
-  pi.on("after_provider_response", (event) => {
-    if (event.status === 429) {
-      cached429 = { status: event.status, headers: event.headers, at: Date.now() };
-    } else if (event.status >= 200 && event.status < 300) {
-      cached429 = null;
-    }
-  });
-
-  // On a settled usage-limit error, decide whether to auto-resume.
-  pi.on("agent_settled", async (_event, settledCtx) => {
-    ctx = settledCtx;
-    if (!scheduler) return;
-
-    const branch = settledCtx.sessionManager.getBranch();
-    const error = lastAssistantError(branch);
-    if (!error) return;
-
-    const detection = detectUsageLimit({
-      provider: settledCtx.model?.provider ?? "",
-      stopReason: error.stopReason,
-      errorMessage: error.errorMessage,
-      cached429,
-      now: Date.now(),
-    });
-    if (!detection) return;
-    if (isErrorHandled(branch, error.entryId)) return;
-
-    const record = (
-      decision: AutoResumeDecision,
-      extra: Pick<ResumeDecisionEntry, "resetSource" | "usageError"> = {},
-    ): void => {
-      recordResumeDecision(pi, {
-        errorEntryId: error.entryId,
-        provider: detection.provider,
-        action: decision.action,
-        ...(decision.action === "schedule"
-          ? { fireAt: decision.fireAt }
-          : { reason: decision.reason }),
-        ...extra,
-      });
-    };
-
-    const gate = checkAutoResumeGates({
-      settings: settings.autoResume,
-      state: autoResume,
-      now: Date.now(),
-    });
-    if (gate) {
-      record(gate);
-      if (gate.action === "notify") settledCtx.ui.notify(gate.reason, "warning");
-      return;
-    }
-
-    // Passive channels can come up empty: before Pi 1.6.1, and still on the
-    // Codex WebSocket transport, no HTTP 429 reaches `after_provider_response`
-    // (cached429 stays null), and e.g. Anthropic's rate_limit_error body
-    // carries no reset time. Fall back to the provider usage API; when
-    // that fails too, the policy schedules a backoff retry instead.
-    let reset = detection.reset;
-    let resetSource: ResetSource | undefined = reset?.source;
-    let usageError: string | undefined;
-    if (!reset) {
-      const gen = generation;
-      const lookup = await lookupResetViaUsageApi(settledCtx);
-      if (gen !== generation || !scheduler) return; // session replaced meanwhile
-      if (lookup.ok) {
-        reset = lookup.reset;
-        resetSource = "usage-api";
-      } else {
-        usageError = lookup.error;
-      }
-    }
-
-    const decision = decideAutoResume({
-      reset,
-      settings: settings.autoResume,
-      state: autoResume,
-      now: Date.now(),
-      fallbackStreak: fallbackStreak(branch),
-    });
-    if (decision.action === "schedule" && decision.basis === "fallback") {
-      resetSource = "fallback";
-    }
-    record(decision, { resetSource, usageError });
-
-    if (decision.action === "schedule") {
-      scheduler.add({
-        fireAt: decision.fireAt,
-        message: settings.autoResume.message,
-        kind: "auto-resume",
-      });
-      autoResume = { count: autoResume.count + 1, lastResumeAt: Date.now() };
-      settledCtx.ui.notify(
-        decision.basis === "fallback"
-          ? `Usage limit reached (${detection.provider}) but the reset time is unknown (${usageError ?? "no reset time"}) — retrying at ${clock(decision.fireAt)}.`
-          : `Usage limit reached (${detection.provider}) — auto-resuming at ${clock(decision.fireAt)}.`,
-        "info",
-      );
-    } else if (decision.action === "notify") {
-      settledCtx.ui.notify(decision.reason, "warning");
-    }
-    // "skip" is not notified; the decision entry records it.
   });
 
   pi.registerCommand("kg", {
     description:
-      "Schedule a one-shot follow-up message (/kg 40m keep going). Also: /kg list, /kg cancel, /kg auto.",
+      "Schedule a one-shot follow-up message (/kg 40m keep going, /kg 19:30). Also: /kg list, /kg cancel.",
     getArgumentCompletions: (prefix: string) => {
-      const options = ["auto", "list", "cancel", "10m", "30m", "1h"];
+      const options = ["list", "cancel", "10m", "30m", "1h", "19:30"];
       const items = options
         .filter((option) => option.startsWith(prefix))
         .map((value) => ({ value, label: value }));
       return items.length > 0 ? items : null;
     },
-    handler: async (args, commandCtx) => {
+    handler: async (args: string, commandCtx: ExtensionContext) => {
       // Without a UI the process exits after this prompt; nothing would fire.
       if (!commandCtx.hasUI) return;
       ctx = commandCtx;
@@ -365,12 +214,12 @@ export default function (pi: ExtensionAPI): void {
   async function runCommand(args: string, c: ExtensionContext): Promise<void> {
     const sched = scheduler;
     if (!sched) return;
-    const command = parseKgCommand(args, settings.defaultMessage);
+    const command = parseKgCommand(args, settings.defaultMessage, Date.now());
 
     switch (command.kind) {
       case "help":
         c.ui.notify(
-          "Usage: /kg <40m|2h30m|90s> [message] | /kg list | /kg cancel | /kg auto",
+          "Usage: /kg <40m|2h30m|90s|19:30> [message] | /kg list | /kg cancel",
           "info",
         );
         return;
@@ -378,43 +227,6 @@ export default function (pi: ExtensionAPI): void {
       case "error":
         c.ui.notify(command.reason, "error");
         return;
-
-      case "auto": {
-        const provider = c.model?.provider;
-        const family = provider ? providerFamily(provider) : null;
-        if (!provider || !family) {
-          c.ui.notify(
-            "Auto mode isn't supported for the current provider. Use /kg <duration> instead.",
-            "warning",
-          );
-          return;
-        }
-        const token = await c.modelRegistry.getApiKeyForProvider(provider);
-        if (!token) {
-          c.ui.notify(`No credential available for ${provider}. Use /kg <duration> instead.`, "warning");
-          return;
-        }
-        const gen = generation;
-        const now = Date.now();
-        let result: UsageResult;
-        try {
-          result = await resolveAutoReset(c, provider, family, token, autoSignal(), now);
-        } catch (e) {
-          result = { ok: false, error: errText(e) };
-        }
-        if (gen !== generation) return; // session was replaced while awaiting the fetch
-        if (!result.ok) {
-          c.ui.notify(`Auto mode failed: ${result.error} Use /kg <duration> to schedule manually.`, "warning");
-          return;
-        }
-        const fireAt = result.reset.at.getTime() + settings.autoResume.bufferSeconds * 1000;
-        const job = sched.add({ fireAt, message: command.message, kind: "auto" });
-        c.ui.notify(
-          `Auto: usage resets ~${clock(result.reset.at.getTime())}; sending "${job.message}" at ${clock(fireAt)}.`,
-          "info",
-        );
-        return;
-      }
 
       case "list": {
         const jobs = sched.list();
@@ -453,64 +265,16 @@ export default function (pi: ExtensionAPI): void {
 
       case "schedule": {
         const job = sched.add({
-          fireAt: Date.now() + command.seconds * 1000,
+          fireAt: command.fireAt,
           message: command.message,
           kind: "manual",
         });
         c.ui.notify(
-          `Scheduled "${job.message}" in ${humanizeDuration(command.seconds)}.`,
+          `Scheduled "${job.message}" at ${clock(job.fireAt)} (${remaining(job.fireAt)} from now).`,
           "info",
         );
         return;
       }
     }
-  }
-
-  /** Usage-API lookup for auto-resume; failures carry a reason for the decision log. */
-  async function lookupResetViaUsageApi(c: ExtensionContext): Promise<UsageResult> {
-    const provider = c.model?.provider;
-    const family = provider ? providerFamily(provider) : null;
-    if (!provider || !family) return { ok: false, error: "No usage API for this provider." };
-    try {
-      const token = await c.modelRegistry.getApiKeyForProvider(provider);
-      if (!token) return { ok: false, error: `No credential available for ${provider}.` };
-      return await resolveAutoReset(c, provider, family, token, autoSignal(), Date.now());
-    } catch (e) {
-      return { ok: false, error: errText(e) };
-    }
-  }
-
-  async function resolveAutoReset(
-    c: ExtensionContext,
-    provider: string,
-    family: ProviderFamily,
-    token: string,
-    signal: AbortSignal,
-    now: number,
-  ): Promise<UsageResult> {
-    if (family === "codex") return fetchCodexReset({ token, signal, now });
-    if (family === "anthropic") return fetchAnthropicReset({ token, signal, now });
-    // gemini: projectId is an index-signature field on the OAuth credential.
-    // One-off read-only lookup (no refresh); modelRegistry.authStorage was removed in pi 0.80.8.
-    const cred = readStoredCredential(provider);
-    const raw = cred && cred.type === "oauth" ? (cred as Record<string, unknown>).projectId : undefined;
-    const projectId = typeof raw === "string" ? raw : undefined;
-    return fetchGeminiReset({ token, projectId, signal, now });
-  }
-
-  function lastAssistantError(
-    branch: SessionEntry[],
-  ): { entryId: string; stopReason?: string; errorMessage?: string } | null {
-    for (let i = branch.length - 1; i >= 0; i -= 1) {
-      const entry = branch[i];
-      if (entry.type === "message" && entry.message.role === "assistant") {
-        return {
-          entryId: entry.id,
-          stopReason: entry.message.stopReason,
-          errorMessage: entry.message.errorMessage,
-        };
-      }
-    }
-    return null;
   }
 }

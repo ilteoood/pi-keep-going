@@ -1,9 +1,9 @@
 import { describe, it, expect } from "vitest";
 import { BLANK_ROW, renderWidgetLines } from "../src/widget";
-import type { Job } from "../src/limits/types";
-import { COMPANIONS, pickCompanion } from "../src/anim";
+import type { Job } from "../src/types";
+import { COMPANIONS } from "../src/anim";
 
-const stripAnsi = (s: string): string => s.replace(/\x1b\[[0-9;]*m/g, "");
+const stripAnsi = (s: string): string => s.replace(new RegExp("\\u001b\\[[0-9;]*m", "g"), "");
 
 function job(id: string, fireAt: number, message = "keep going"): Job {
   return { id, fireAt, message, kind: "manual", state: "created" };

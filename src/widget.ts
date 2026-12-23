@@ -1,5 +1,5 @@
 import { humanizeDuration } from "./duration";
-import type { Job } from "./limits/types";
+import type { Job } from "./types";
 import { COMPANIONS, companionAsciiFrame, companionFrame, type CompanionStyle } from "./anim";
 import { renderHalfBlocks, type ColorMode } from "./sprite";
 
