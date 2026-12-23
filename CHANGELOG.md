@@ -27,3 +27,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - pi-keep-going is retired in favor of pi-seat, which resumes after usage
   limits and can switch accounts. This is the last release of that line.
+

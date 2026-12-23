@@ -1,5 +1,9 @@
-import { describe, it, expect } from "vitest";
-import { parseTimeOfDay, nextOccurrenceOfMinutesOfDay, resolveTimeOfDay } from "../src/time";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import {
+  parseTimeOfDay,
+  nextOccurrenceOfMinutesOfDay,
+  resolveTimeOfDay,
+} from "../src/time";
 
 /** Fixed reference: 2026-12-23 12:00:00 local. */
 const NOON = new Date(2026, 11, 23, 12, 0, 0, 0).getTime();
@@ -40,9 +44,28 @@ describe("nextOccurrenceOfMinutesOfDay", () => {
   it("rolls over when the time equals now", () => {
     expect(nextOccurrenceOfMinutesOfDay(12 * 60, NOON)).toBe(localTime(2026, 11, 24, 12, 0));
   });
+
+  it("handles the fall-back repeated hour", () => {
+    vi.stubEnv("TZ", "America/New_York");
+    const beforeSecondOccurrence = new Date(2026, 10, 1, 1, 0, 0).getTime();
+    expect(nextOccurrenceOfMinutesOfDay(1 * 60 + 30, beforeSecondOccurrence)).toBe(
+      new Date(2026, 10, 1, 1, 30, 0).getTime(),
+    );
+  });
+
+  it("handles the spring-forward missing hour", () => {
+    vi.stubEnv("TZ", "America/New_York");
+    const beforeMissingHour = new Date(2026, 2, 8, 1, 0, 0).getTime();
+    expect(nextOccurrenceOfMinutesOfDay(2 * 60 + 30, beforeMissingHour)).toBe(
+      new Date(2026, 2, 8, 3, 30, 0).getTime(),
+    );
+  });
 });
 
 describe("resolveTimeOfDay", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
   it("combines parsing and resolution", () => {
     expect(resolveTimeOfDay("19.30", NOON)).toBe(localTime(2026, 11, 23, 19, 30));
     expect(resolveTimeOfDay("bogus", NOON)).toBeNull();
