@@ -28,7 +28,7 @@
     "src"
   ],
   "engines": {
-    "node": ">=20.3.0"
+    "node": ">=26.15.1"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
