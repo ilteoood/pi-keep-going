@@ -48,8 +48,8 @@ While anything is pending, a countdown sits above the editor with a small
 animated companion — a dog or a cat, chosen at random each time a countdown
 starts:
 
-```
 ```text
+⏱ keep going in 7m 58s (14:23)
 ```
 
 The art is original pixel art, drawn as truecolor half-blocks so one terminal

@@ -45,19 +45,35 @@ describe("nextOccurrenceOfMinutesOfDay", () => {
     expect(nextOccurrenceOfMinutesOfDay(12 * 60, NOON)).toBe(localTime(2026, 11, 24, 12, 0));
   });
 
-  it("handles the fall-back repeated hour", () => {
+  it("resolves the earlier occurrence of a fall-back repeated hour", () => {
     vi.stubEnv("TZ", "America/New_York");
-    const beforeSecondOccurrence = new Date(2026, 10, 1, 1, 0, 0).getTime();
-    expect(nextOccurrenceOfMinutesOfDay(1 * 60 + 30, beforeSecondOccurrence)).toBe(
+    const beforeFirstOccurrence = new Date(2026, 10, 1, 1, 0, 0).getTime();
+    expect(nextOccurrenceOfMinutesOfDay(1 * 60 + 30, beforeFirstOccurrence)).toBe(
       new Date(2026, 10, 1, 1, 30, 0).getTime(),
     );
   });
 
-  it("handles the spring-forward missing hour", () => {
+  it("skips the past occurrence and resolves the repeated hour when already past it", () => {
+    vi.stubEnv("TZ", "America/New_York");
+    const betweenOccurrences = new Date(2026, 10, 1, 1, 45, 0).getTime();
+    expect(nextOccurrenceOfMinutesOfDay(1 * 60 + 30, betweenOccurrences)).toBe(
+      new Date(2026, 10, 1, 1, 30, 0).getTime() + 60 * 60 * 1000,
+    );
+  });
+
+  it("resolves a spring-forward missing hour to the next day that contains it", () => {
     vi.stubEnv("TZ", "America/New_York");
     const beforeMissingHour = new Date(2026, 2, 8, 1, 0, 0).getTime();
     expect(nextOccurrenceOfMinutesOfDay(2 * 60 + 30, beforeMissingHour)).toBe(
-      new Date(2026, 2, 8, 3, 30, 0).getTime(),
+      new Date(2026, 2, 9, 2, 30, 0).getTime(),
+    );
+  });
+
+  it("resolves a spring-forward missing hour scheduled after the shift to the next day", () => {
+    vi.stubEnv("TZ", "America/New_York");
+    const afterMissingHour = new Date(2026, 2, 8, 4, 0, 0).getTime();
+    expect(nextOccurrenceOfMinutesOfDay(2 * 60 + 30, afterMissingHour)).toBe(
+      new Date(2026, 2, 9, 2, 30, 0).getTime(),
     );
   });
 });
